@@ -1,0 +1,80 @@
+version: "3.8"
+
+services:
+  # Message Broker
+  redis:
+    image: redis:alpine
+    ports:
+      - "6379:6379"
+    networks:
+      - nids_net
+
+  # Database
+  mongo:
+    image: mongo:latest
+    ports:
+      - "27017:27017"
+    networks:
+      - nids_net
+
+  # Visualization
+  grafana:
+    image: grafana/grafana
+    ports:
+      - "3000:3000"
+    networks:
+      - nids_net
+
+  ingestor:
+    build: ./ingestor
+    container_name: nids_ingestor
+    restart: always
+    cap_add:
+      - NET_ADMIN
+    depends_on:
+      - redis
+    networks:
+      - nids_net
+
+  extractor:
+    build: ./extractor
+    container_name: nids_extractor
+    restart: always
+    depends_on:
+      - redis
+    networks:
+      - nids_net
+
+  detector:
+    build: ./detector
+    container_name: nids_detector
+    restart: always
+    depends_on:
+      - redis
+    networks:
+      - nids_net
+
+  logger:
+    build: ./logger
+    container_name: nids_logger
+    restart: always
+    depends_on:
+      - redis
+      - mongo
+    networks:
+      - nids_net
+
+  dashboard:
+    build: ./dashboard
+    container_name: nids_dashboard
+    restart: always
+    ports:
+      - "8501:8501"
+    depends_on:
+      - mongo
+    networks:
+      - nids_net
+
+networks:
+  nids_net:
+    driver: bridge

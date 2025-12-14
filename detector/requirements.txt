@@ -1,0 +1,4 @@
+redis
+numpy
+scikit-learn
+joblib
