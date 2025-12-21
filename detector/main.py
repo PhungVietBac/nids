@@ -1,115 +1,128 @@
 import redis
 import json
 import numpy as np
-import os
 import joblib
-from tensorflow.keras.models import Sequential, load_model
-from tensorflow.keras.layers import Dense, Input
-from sklearn.preprocessing import StandardScaler
+import os
+import sys
+import warnings
+
+# Tắt cảnh báo UserWarning của sklearn
+warnings.filterwarnings("ignore")
 
 r = redis.Redis(host='redis', port=6379, db=0)
 pubsub = r.pubsub()
 pubsub.subscribe('features_ready')
 
-MODEL_PATH = 'nids_autoencoder.keras'
-SCALER_PATH = 'nids_scaler.pkl'
-INPUT_DIM = 16  # Khớp với số lượng đặc trưng ở Extractor
+# Tên file
+MODEL_FILE = 'svm_binary_model.pkl'
+SCALER_FILE = 'scaler.pkl'
+IPCA_FILE = 'ipca.pkl'
 
-# 1. Hàm tạo mô hình Deep Autoencoder
-def create_autoencoder():
-    model = Sequential([
-        Input(shape=(INPUT_DIM,)),
-        Dense(12, activation="relu"),
-        Dense(8, activation="relu"), # Bottleneck (Latent Space)
-        Dense(12, activation="relu"),
-        Dense(INPUT_DIM, activation="linear") # Output tái tạo lại Input
-    ])
-    model.compile(optimizer='adam', loss='mse')
-    return model
+print("⏳ Đang khởi động AI Detector (Incremental PCA)...")
 
-# 2. Tự động huấn luyện lại (Online Learning)
-# Đây là tính năng "Tự học hành vi bình thường" trong đề cương
-def train_on_captured_traffic():
-    print("⏳ Collecting normal traffic for calibration...")
-    data_buffer = []
+# 1. Load các thành phần AI
+try:
+    if not os.path.exists(MODEL_FILE) or not os.path.exists(SCALER_FILE) or not os.path.exists(IPCA_FILE):
+        raise FileNotFoundError("Thiếu 1 trong 3 file: model, scaler, ipca")
+
+    model = joblib.load(MODEL_FILE)
+    scaler = joblib.load(SCALER_FILE)
+    ipca = joblib.load(IPCA_FILE) # Load IncrementalPCA
     
-    # Thu thập 500 mẫu giao thông thực tế
-    sub = r.pubsub()
-    sub.subscribe('features_ready')
-    for msg in sub.listen():
-        if msg['type'] == 'message':
-            feat = json.loads(msg['data'])['features']
-            data_buffer.append(feat)
-            print(f"Collected {len(data_buffer)}/500", end='\r')
-            if len(data_buffer) >= 500: break
+    # Lấy thông số Input cần thiết
+    # Scaler chạy trước PCA, nên ta cần biết Scaler đòi bao nhiêu cột
+    REQUIRED_INPUTS = getattr(scaler, "n_features_in_", 42) 
     
-    # Huấn luyện
-    X_train = np.array(data_buffer)
-    scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X_train)
-    
-    model = create_autoencoder()
-    model.fit(X_scaled, X_scaled, epochs=20, batch_size=32, verbose=0)
-    
-    model.save(MODEL_PATH)
-    joblib.dump(scaler, SCALER_PATH)
-    print("✅ Model Trained & Scaler Saved!")
-    return model, scaler
+    print(f"✅ Đã tải xong bộ não AI. Yêu cầu đầu vào: {REQUIRED_INPUTS} đặc trưng.")
 
-# 3. Load hoặc Train mới
-if not os.path.exists(MODEL_PATH):
-    print("⚠️ No model found. Starting Auto-Calibration Mode.")
-    model, scaler = train_on_captured_traffic()
-else:
-    model = load_model(MODEL_PATH)
-    scaler = joblib.load(SCALER_PATH)
-    print("✅ Loaded Existing AI Model.")
+except Exception as e:
+    print(f"❌ CRITICAL ERROR: {e}")
+    sys.exit(1)
 
-# Ngưỡng phát hiện (MSE Threshold)
-# Nếu sai số tái tạo > ngưỡng này => Bất thường
-THRESHOLD = 0.5 
-
-print("🛡️ AI Zero-Day Detector Started...")
+print("🛡️ Hệ thống đang giám sát...")
 
 for message in pubsub.listen():
     if message['type'] == 'message':
         try:
             data = json.loads(message['data'])
-            features = np.array([data['features']])
+            features = np.array([data['features']]) # Dữ liệu từ Extractor
             
-            # Chuẩn hóa
-            features_scaled = scaler.transform(features)
+            # === BƯỚC 1: PADDING (Điền khuyết) ===
+            # Extractor tính được N cột, nhưng Scaler cần M cột (REQUIRED_INPUTS)
+            current_cols = features.shape[1]
             
-            # Dự đoán (Tái tạo)
-            reconstructions = model.predict(features_scaled, verbose=0)
-            
-            # Tính sai số (MSE)
-            mse = np.mean(np.power(features_scaled - reconstructions, 2))
-            
-            is_anomaly = mse > THRESHOLD
-            
-            # Logic "Hybrid": Nếu Rate quá cao (DDoS), cảnh báo ngay
-            # Feature index 9 là packet/s
-            if features[0][9] > 1000: 
-                is_anomaly = True
-                type_attack = "High-Rate DDoS"
+            if current_cols < REQUIRED_INPUTS:
+                # Thiếu thì thêm số 0 vào cuối
+                padding = np.zeros((1, REQUIRED_INPUTS - current_cols))
+                features_padded = np.hstack((features, padding))
+            elif current_cols > REQUIRED_INPUTS:
+                # Thừa thì cắt bớt
+                features_padded = features[:, :REQUIRED_INPUTS]
             else:
-                type_attack = "Zero-Day/Anomaly"
+                features_padded = features
 
-            alert = {
-                "timestamp": data['timestamp'],
-                "src_ip": data['src_ip'],
-                "dst_ip": data['dst_ip'],
-                "mse_score": float(mse),
-                "is_anomaly": bool(is_anomaly),
-                "type": type_attack if is_anomaly else "Normal"
+            # === BƯỚC 2: BIẾN ĐỔI DỮ LIỆU (Pipeline) ===
+            
+            # 2a. Scaler (Chuẩn hóa)
+            features_scaled = scaler.transform(features_padded)
+            
+            # 2b. Incremental PCA (Giảm chiều xuống 20 cột)
+            features_pca = ipca.transform(features_scaled)
+            
+            # === BƯỚC 3: DỰ ĐOÁN (Model) ===
+            prediction = model.predict(features_pca)[0]
+            
+            # Tính độ tin cậy (Confidence Score)
+            confidence = 0.0
+            if hasattr(model, "predict_proba"):
+                try:
+                    confidence = np.max(model.predict_proba(features_pca))
+                except: pass
+            elif hasattr(model, "decision_function"):
+                # Với SVM, decision_function càng xa 0 càng tin cậy
+                confidence = abs(model.decision_function(features_pca)[0])
+
+            # === BƯỚC 4: LOGIC CẢNH BÁO ===
+            # Bạn cần kiểm tra lại trên Colab: Class nào là tấn công?
+            # Thường là: 0=Normal, 1=Attack HOẶC tên cụ thể như 'DoS', 'Generic'
+            
+            is_attack = False
+            attack_type = "Normal"
+
+            # Case A: Model phân loại Binary (0/1)
+            if isinstance(prediction, (int, np.integer)):
+                if prediction != 0: # Giả sử 0 là Normal
+                    is_attack = True
+                    attack_type = f"Attack Type {prediction}"
+            
+            # Case B: Model phân loại String (tên tấn công)
+            elif isinstance(prediction, str):
+                if prediction.lower() != "normal":
+                    is_attack = True
+                    attack_type = prediction
+
+            # === BỘ LỌC THỰC TẾ (REALITY FILTER) ===
+            # Tránh báo động giả cho traffic nội bộ Docker
+            if is_attack:
+                # Nếu Duration cực ngắn và Rate thấp (ping/ack thường) -> Bỏ qua
+                duration = features_padded[0][0]
+                if duration < 0.0001 and confidence < 0.9:
+                    is_attack = False
+                    attack_type = "Normal (Filtered)"
+
+            # === GỬI KẾT QUẢ ===
+            result = {
+                "timestamp": data['metadata']['timestamp'],
+                "src_ip": data['metadata']['src_ip'],
+                "mse_score": float(confidence), # Dùng confidence làm chỉ số hiển thị
+                "is_anomaly": bool(is_attack),
+                "type": str(attack_type)
             }
             
-            r.publish('alerts', json.dumps(alert))
+            r.publish('alerts', json.dumps(result))
             
-            if is_anomaly:
-                print(f"🚨 ALERT! IP: {data['src_ip']} -> MSE: {mse:.4f} ({type_attack})")
-                
+            if is_attack:
+                print(f"🚨 PHÁT HIỆN: {attack_type} | Conf: {confidence:.2f} | IP: {data['metadata']['src_ip']}")
+
         except Exception as e:
-            # print(e)
-            pass
+            print(f"Lỗi xử lý gói tin: {e}")
