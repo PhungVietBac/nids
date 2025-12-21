@@ -2,3 +2,4 @@ redis
 numpy
 scikit-learn
 joblib
+tensorflow
